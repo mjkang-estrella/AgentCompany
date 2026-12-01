@@ -124,7 +124,9 @@ Do not set `PORT` on Vercel. The deployed app uses static files plus the public 
 The legacy `migration:backfillFeedGroups` and `migration:backfillBodiesAndStats`
 actions are available to deployment operators through the Convex dashboard or
 CLI. They migrate inline article content and metadata together, preserve populated
-split-body fields, and skip deleted articles. Run `backfillBodiesAndStats` during
+split-body fields, and skip deleted articles. If merging inline and split content
+would exceed Convex's document limit, the backfill logs the article ID and leaves
+the content in place. Run `backfillBodiesAndStats` during
 a maintenance window with article writes and sync paused so its rebuilt counts
 reflect a stable archive.
 

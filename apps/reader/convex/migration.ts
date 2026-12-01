@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { getDocumentSize, v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -13,6 +13,8 @@ import { buildArticleQueryFields, emptyStoredStats } from "./readerStats";
 
 const normalizeFeedGroup = (value: { feedGroup?: string; feedFolder?: string; folder?: string }) =>
   normalizeFeedGroupName(value.feedGroup || value.feedFolder || value.folder || "Uncategorized");
+
+const MAX_DOCUMENT_BYTES = 1024 * 1024;
 
 export const importFeeds = action({
   args: {
@@ -271,37 +273,45 @@ export const backfillArticle = internalMutation({
     const body = await getArticleBodyDocument(ctx, articleId);
     // A partial migration can leave useful inline content alongside a split body.
     const bodyHtml = body?.bodyHtml || article.bodyHtml || "";
-    const summaryHtml = body?.summaryHtml || article.summaryHtml || (body ? "" : bodyHtml);
+    const summaryHtml = body?.summaryHtml || article.summaryHtml || "";
     const useLegacyBody = !body?.bodyHtml && Boolean(article.bodyHtml);
     const bodySource = (useLegacyBody && article.bodySource) || body?.bodySource || article.bodySource || "feed";
-    let contentHash = article.contentHash;
+    const hasContent = Boolean(bodyHtml || summaryHtml);
+    const bodyChanged = hasContent && (body?.bodyHtml !== bodyHtml || body?.summaryHtml !== summaryHtml);
+    const content = { bodyHtml, bodySource, summaryHtml };
+    const queryPatch = { feedGroup, ...queryFields, sourceType };
+    const metadata = { feedGroup, isSaved: article.isSaved, publishedDigestDate: queryFields.publishedDigestDate, sourceType };
 
-    if (bodyHtml || summaryHtml) {
-      const bodyChanged = body?.bodyHtml !== bodyHtml || body?.summaryHtml !== summaryHtml;
-      if (bodyChanged) {
-        const content = { bodyHtml, bodySource, summaryHtml };
-        if (body) {
-          await ctx.db.patch(body._id, content);
-        } else {
-          await ctx.db.insert("articleBodies", { articleId, ...content });
+    if (bodyChanged) {
+      const nextBody = { ...body, articleId, ...content };
+      if (getDocumentSize(nextBody) > MAX_DOCUMENT_BYTES) {
+        // The read path still serves the inline fallback when the combined body cannot fit.
+        console.warn(`Reader backfill kept inline fields for oversized article ${articleId}`);
+        if (getDocumentSize({ ...article, ...queryPatch }) <= MAX_DOCUMENT_BYTES) {
+          await ctx.db.patch(articleId, { ...queryPatch, feedFolder: undefined });
         }
+        return metadata;
       }
-      if (bodyChanged || !contentHash) {
-        contentHash = hashArticleContent({ ...article, canonicalUrl, bodyHtml, summaryHtml });
+      if (body) {
+        await ctx.db.patch(body._id, content);
+      } else {
+        await ctx.db.insert("articleBodies", { articleId, ...content });
       }
     }
+
+    const contentHash = hasContent && (bodyChanged || !article.contentHash)
+      ? hashArticleContent({ ...article, canonicalUrl, bodyHtml, summaryHtml })
+      : article.contentHash;
 
     await ctx.db.patch(articleId, {
       ...clearLegacyArticleBodyFields,
       canonicalUrl,
       contentHash,
-      feedGroup,
       feedFolder: undefined,
-      ...queryFields,
-      sourceType
+      ...queryPatch
     });
 
-    return { feedGroup, isSaved: article.isSaved, publishedDigestDate: queryFields.publishedDigestDate, sourceType };
+    return metadata;
   }
 });
 
