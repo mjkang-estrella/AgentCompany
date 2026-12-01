@@ -121,6 +121,13 @@ Do not set `PORT` on Vercel. The deployed app uses static files plus the public 
 - Cron syncing and Daily Digest scheduling are defined in [apps/reader/convex/crons.ts](/Users/mjkang/Develop/AgentCompany/apps/reader/convex/crons.ts).
 - Newsletter polling is also scheduled in [apps/reader/convex/crons.ts](/Users/mjkang/Develop/AgentCompany/apps/reader/convex/crons.ts).
 
+The legacy `migration:backfillFeedGroups` and `migration:backfillBodiesAndStats`
+actions are available to deployment operators through the Convex dashboard or
+CLI. They migrate inline article content and metadata together, preserve populated
+split-body fields, and skip deleted articles. Run `backfillBodiesAndStats` during
+a maintenance window with article writes and sync paused so its rebuilt counts
+reflect a stable archive.
+
 ## Remote MCP for AI Newsletter
 
 Endpoint shape: `https://<deployment>.convex.site/mcp`. After production deployment,

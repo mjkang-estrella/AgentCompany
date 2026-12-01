@@ -1,12 +1,15 @@
 import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
-import { action, internalMutation, internalQuery } from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
+import { action, internalAction, internalMutation, internalQuery } from "./_generated/server";
+import type { ActionCtx } from "./_generated/server";
 
 import { hashArticleContent } from "../lib/content-hash.mjs";
 import { normalizeFeedGroupName } from "../lib/feed-group-name.mjs";
 import { canonicalizeUrl } from "../lib/html.mjs";
-import { buildArticleQueryFields } from "./readerStats";
+import { clearLegacyArticleBodyFields, getArticleBodyDocument } from "./articleContent";
+import { buildArticleQueryFields, emptyStoredStats } from "./readerStats";
 
 const normalizeFeedGroup = (value: { feedGroup?: string; feedFolder?: string; folder?: string }) =>
   normalizeFeedGroupName(value.feedGroup || value.feedFolder || value.folder || "Uncategorized");
@@ -52,11 +55,11 @@ export const importFeeds = action({
   }
 });
 
-export const backfillFeedGroups = action({
+export const backfillFeedGroups = internalAction({
   args: {},
+  returns: v.object({ migratedArticles: v.number(), migratedFeeds: v.number() }),
   handler: async (ctx) => {
     const allFeeds = await ctx.runQuery(internal.migration.listFeeds, {});
-    const feedGroupById = new Map(allFeeds.map((feed) => [feed._id, normalizeFeedGroup(feed)]));
 
     let migratedFeeds = 0;
     for (const feed of allFeeds) {
@@ -68,55 +71,14 @@ export const backfillFeedGroups = action({
       migratedFeeds += 1;
     }
 
-    const articles = await ctx.runQuery(internal.migration.listArticleIds, {});
     let migratedArticles = 0;
-    for (const articleId of articles) {
-      const article = await ctx.runQuery(internal.migration.getArticleDocument, { articleId });
-      if (!article) {
-        continue;
+    for await (const articleIds of articleIdPages(ctx)) {
+      for (const articleId of articleIds) {
+        const article = await ctx.runMutation(internal.migration.backfillArticle, { articleId });
+        if (article) {
+          migratedArticles += 1;
+        }
       }
-
-      const sourceType = article.sourceType || "feed";
-      const resolvedFeedGroup = feedGroupById.get(article.feedId);
-      const feedGroup = sourceType === "manual"
-        ? ""
-        : (
-            (resolvedFeedGroup && resolvedFeedGroup !== "Uncategorized" ? resolvedFeedGroup : "") ||
-            article.feedGroup ||
-            article.feedFolder ||
-            resolvedFeedGroup ||
-            "Uncategorized"
-          );
-      const queryFields = buildArticleQueryFields({
-        feedTitle: article.feedTitle,
-        publishedAt: article.publishedAt,
-        sourceType
-      });
-
-      const canonicalUrl = canonicalizeUrl(article.url);
-      await ctx.runMutation(internal.migration.patchArticleDocument, {
-        articleId,
-        bodyHtml: article.bodyHtml || "",
-        bodySource: article.bodySource || "feed",
-        canonicalUrl,
-        contentHash: hashArticleContent({
-          author: article.author || "",
-          bodyHtml: article.bodyHtml || "",
-          canonicalUrl,
-          previewText: article.previewText,
-          publishedAt: article.publishedAt,
-          summaryHtml: article.summaryHtml || article.bodyHtml || "",
-          thumbnailUrl: article.thumbnailUrl || "",
-          title: article.title,
-          url: article.url
-        }),
-        feedGroup,
-        isYoutube: queryFields.isYoutube,
-        publishedDigestDate: queryFields.publishedDigestDate,
-        sourceType,
-        summaryHtml: article.summaryHtml || article.bodyHtml || ""
-      });
-      migratedArticles += 1;
     }
 
     return {
@@ -136,6 +98,36 @@ export const listArticleIds = internalQuery({
   handler: async (ctx) => (await ctx.db.query("articles").collect()).map((article) => article._id)
 });
 
+export const listArticleIdPage = internalQuery({
+  args: { cursor: v.union(v.string(), v.null()) },
+  returns: v.object({
+    articleIds: v.array(v.id("articles")),
+    continueCursor: v.string(),
+    isDone: v.boolean()
+  }),
+  handler: async (ctx, { cursor }) => {
+    // Legacy articles can still contain a full body, so keep each page small.
+    const { page, continueCursor, isDone } = await ctx.db.query("articles").paginate({
+      cursor,
+      numItems: 5
+    });
+    return { articleIds: page.map((article) => article._id), continueCursor, isDone };
+  }
+});
+
+async function* articleIdPages(ctx: ActionCtx): AsyncGenerator<Id<"articles">[]> {
+  let cursor: string | null = null;
+  while (true) {
+    const page: { articleIds: Id<"articles">[]; continueCursor: string; isDone: boolean } =
+      await ctx.runQuery(internal.migration.listArticleIdPage, { cursor });
+    yield page.articleIds;
+    if (page.isDone) {
+      return;
+    }
+    cursor = page.continueCursor;
+  }
+}
+
 export const getArticleDocument = internalQuery({
   args: {
     articleId: v.id("articles")
@@ -146,7 +138,7 @@ export const getArticleDocument = internalQuery({
 export const backfillQueryFieldsAndStats = action({
   args: {},
   handler: async (ctx) => {
-    const allFeeds = await ctx.runQuery(internal.migration.listFeeds, {});
+    const allFeeds: Doc<"feeds">[] = await ctx.runQuery(internal.migration.listFeeds, {});
     const feedGroupById = new Map(allFeeds.map((feed) => [feed._id, normalizeFeedGroup(feed)]));
     const articleIds = await ctx.runQuery(internal.migration.listArticleIds, {});
 
@@ -165,7 +157,7 @@ export const backfillQueryFieldsAndStats = action({
       }
 
       const sourceType = article.sourceType || "feed";
-      const resolvedFeedGroup = feedGroupById.get(article.feedId);
+      const resolvedFeedGroup = article.feedId ? feedGroupById.get(article.feedId) : undefined;
       const feedGroup = sourceType === "manual"
         ? ""
         : (
@@ -249,120 +241,101 @@ export const patchArticleQueryFields = internalMutation({
   }
 });
 
-export const patchArticleDocument = internalMutation({
-  args: {
-    articleId: v.id("articles"),
-    canonicalUrl: v.string(),
-    contentHash: v.string(),
-    bodyHtml: v.optional(v.string()),
-    bodySource: v.optional(v.union(v.literal("feed"), v.literal("fetched"))),
+export const backfillArticle = internalMutation({
+  args: { articleId: v.id("articles") },
+  returns: v.union(v.null(), v.object({
     feedGroup: v.string(),
-    isYoutube: v.boolean(),
+    isSaved: v.boolean(),
     publishedDigestDate: v.string(),
-    sourceType: v.union(v.literal("feed"), v.literal("manual")),
-    summaryHtml: v.optional(v.string())
-  },
-  handler: async (ctx, args) => {
-    await ctx.db.patch(args.articleId, {
-      bodyHtml: undefined,
-      bodySource: undefined,
-      canonicalUrl: args.canonicalUrl,
-      contentHash: args.contentHash,
-      feedGroup: args.feedGroup,
+    sourceType: v.union(v.literal("feed"), v.literal("manual"))
+  })),
+  handler: async (ctx, { articleId }) => {
+    const article = await ctx.db.get(articleId);
+    if (!article || article.deletedAt !== undefined) {
+      return null;
+    }
+
+    const { sourceType = "feed" } = article;
+    const feed = sourceType === "feed" && article.feedId ? await ctx.db.get(article.feedId) : null;
+    const resolvedFeedGroup = feed ? normalizeFeedGroup(feed) : "";
+    const feedGroup = sourceType === "manual"
+      ? ""
+      : (
+          (resolvedFeedGroup !== "Uncategorized" && resolvedFeedGroup) ||
+          article.feedGroup ||
+          article.feedFolder ||
+          "Uncategorized"
+        );
+    const queryFields = buildArticleQueryFields({ ...article, sourceType });
+    const canonicalUrl = article.canonicalUrl || canonicalizeUrl(article.url);
+    const body = await getArticleBodyDocument(ctx, articleId);
+    // A partial migration can leave useful inline content alongside a split body.
+    const bodyHtml = body?.bodyHtml || article.bodyHtml || "";
+    const summaryHtml = body?.summaryHtml || article.summaryHtml || (body ? "" : bodyHtml);
+    const useLegacyBody = !body?.bodyHtml && Boolean(article.bodyHtml);
+    const bodySource = (useLegacyBody && article.bodySource) || body?.bodySource || article.bodySource || "feed";
+    let contentHash = article.contentHash;
+
+    if (bodyHtml || summaryHtml) {
+      const bodyChanged = body?.bodyHtml !== bodyHtml || body?.summaryHtml !== summaryHtml;
+      if (bodyChanged) {
+        const content = { bodyHtml, bodySource, summaryHtml };
+        if (body) {
+          await ctx.db.patch(body._id, content);
+        } else {
+          await ctx.db.insert("articleBodies", { articleId, ...content });
+        }
+      }
+      if (bodyChanged || !contentHash) {
+        contentHash = hashArticleContent({ ...article, canonicalUrl, bodyHtml, summaryHtml });
+      }
+    }
+
+    await ctx.db.patch(articleId, {
+      ...clearLegacyArticleBodyFields,
+      canonicalUrl,
+      contentHash,
+      feedGroup,
       feedFolder: undefined,
-      isYoutube: args.isYoutube,
-      publishedDigestDate: args.publishedDigestDate,
-      sourceType: args.sourceType,
-      summaryHtml: undefined
+      ...queryFields,
+      sourceType
     });
+
+    return { feedGroup, isSaved: article.isSaved, publishedDigestDate: queryFields.publishedDigestDate, sourceType };
   }
 });
 
-export const backfillBodiesAndStats = action({
+export const backfillBodiesAndStats = internalAction({
   args: {},
+  returns: v.object({
+    migratedArticles: v.number(),
+    stats: v.object({
+      all: v.number(),
+      feedGroups: v.record(v.string(), v.number()),
+      manual: v.number(),
+      saved: v.number()
+    })
+  }),
   handler: async (ctx) => {
-    const allFeeds = await ctx.runQuery(internal.migration.listFeeds, {});
-    const feedGroupById = new Map(allFeeds.map((feed) => [feed._id, normalizeFeedGroup(feed)]));
-    const articleIds = await ctx.runQuery(internal.migration.listArticleIds, {});
+    const stats = emptyStoredStats();
+    const dailyFeedCounts: Record<string, number> = {};
 
-    const stats = {
-      all: 0,
-      feedGroups: {} as Record<string, number>,
-      manual: 0,
-      saved: 0
-    };
-    const dailyFeedCounts = {} as Record<string, number>;
-
-    for (const articleId of articleIds) {
-      const article = await ctx.runQuery(internal.migration.getArticleDocument, { articleId });
-      if (!article) {
-        continue;
-      }
-
-      const sourceType = article.sourceType || "feed";
-      const resolvedFeedGroup = feedGroupById.get(article.feedId);
-      const feedGroup = sourceType === "manual"
-        ? ""
-        : (
-            (resolvedFeedGroup && resolvedFeedGroup !== "Uncategorized" ? resolvedFeedGroup : "") ||
-            article.feedGroup ||
-            article.feedFolder ||
-            resolvedFeedGroup ||
-            "Uncategorized"
-          );
-      const canonicalUrl = canonicalizeUrl(article.url);
-      const bodyHtml = article.bodyHtml || "";
-      const summaryHtml = article.summaryHtml || bodyHtml;
-      const bodySource = article.bodySource || "feed";
-      const queryFields = buildArticleQueryFields({
-        feedTitle: article.feedTitle,
-        publishedAt: article.publishedAt,
-        sourceType
-      });
-      const contentHash = hashArticleContent({
-        author: article.author || "",
-        bodyHtml,
-        canonicalUrl,
-        previewText: article.previewText,
-        publishedAt: article.publishedAt,
-        summaryHtml,
-        thumbnailUrl: article.thumbnailUrl || "",
-        title: article.title,
-        url: article.url
-      });
-
-      await ctx.runMutation(internal.reader.upsertArticleBody, {
-        articleId,
-        bodyHtml,
-        bodySource,
-        summaryHtml
-      });
-      await ctx.runMutation(internal.migration.patchArticleDocument, {
-        articleId,
-        bodyHtml,
-        bodySource,
-        canonicalUrl,
-        contentHash,
-        feedGroup,
-        isYoutube: queryFields.isYoutube,
-        publishedDigestDate: queryFields.publishedDigestDate,
-        sourceType,
-        summaryHtml
-      });
-
-      if (!article.deletedAt) {
+    for await (const articleIds of articleIdPages(ctx)) {
+      for (const articleId of articleIds) {
+        const article = await ctx.runMutation(internal.migration.backfillArticle, { articleId });
+        if (!article) {
+          continue;
+        }
+        const { feedGroup, isSaved, publishedDigestDate, sourceType } = article;
         stats.all += 1;
-        if (article.isSaved) {
+        if (isSaved) {
           stats.saved += 1;
         }
         if (sourceType === "manual") {
           stats.manual += 1;
-        } else if (feedGroup) {
+        } else {
           stats.feedGroups[feedGroup] = (stats.feedGroups[feedGroup] || 0) + 1;
-        }
-        if (sourceType === "feed") {
-          dailyFeedCounts[queryFields.publishedDigestDate] =
-            (dailyFeedCounts[queryFields.publishedDigestDate] || 0) + 1;
+          dailyFeedCounts[publishedDigestDate] = (dailyFeedCounts[publishedDigestDate] || 0) + 1;
         }
       }
     }
@@ -373,7 +346,7 @@ export const backfillBodiesAndStats = action({
     });
 
     return {
-      migratedArticles: articleIds.length,
+      migratedArticles: stats.all,
       stats
     };
   }
