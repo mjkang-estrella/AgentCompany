@@ -2,7 +2,7 @@ import { getDocumentSize, v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { action, internalAction, internalMutation, internalQuery } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery } from "./_generated/server";
 import type { ActionCtx } from "./_generated/server";
 
 import { hashArticleContent } from "../lib/content-hash.mjs";
@@ -15,8 +15,14 @@ const normalizeFeedGroup = (value: { feedGroup?: string; feedFolder?: string; fo
   normalizeFeedGroupName(value.feedGroup || value.feedFolder || value.folder || "Uncategorized");
 
 const MAX_DOCUMENT_BYTES = 1024 * 1024;
+const statsValidator = v.object({
+  all: v.number(),
+  feedGroups: v.record(v.string(), v.number()),
+  manual: v.number(),
+  saved: v.number()
+});
 
-export const importFeeds = action({
+export const importFeeds = internalAction({
   args: {
     feeds: v.array(
       v.object({
@@ -30,6 +36,7 @@ export const importFeeds = action({
       })
     )
   },
+  returns: v.object({ imported: v.number(), queued: v.number() }),
   handler: async (ctx, args) => {
     const imported = [];
 
@@ -59,7 +66,11 @@ export const importFeeds = action({
 
 export const backfillFeedGroups = internalAction({
   args: {},
-  returns: v.object({ migratedArticles: v.number(), migratedFeeds: v.number() }),
+  returns: v.object({
+    migratedArticles: v.number(),
+    migratedFeeds: v.number(),
+    unpatchableArticles: v.number()
+  }),
   handler: async (ctx) => {
     const allFeeds = await ctx.runQuery(internal.migration.listFeeds, {});
 
@@ -74,18 +85,22 @@ export const backfillFeedGroups = internalAction({
     }
 
     let migratedArticles = 0;
+    let unpatchableArticles = 0;
     for await (const articleIds of articleIdPages(ctx)) {
       for (const articleId of articleIds) {
         const article = await ctx.runMutation(internal.migration.backfillArticle, { articleId });
-        if (article) {
+        if (article?.indexed) {
           migratedArticles += 1;
+        } else if (article) {
+          unpatchableArticles += 1;
         }
       }
     }
 
     return {
       migratedArticles,
-      migratedFeeds
+      migratedFeeds,
+      unpatchableArticles
     };
   }
 });
@@ -137,8 +152,9 @@ export const getArticleDocument = internalQuery({
   handler: async (ctx, args) => ctx.db.get(args.articleId)
 });
 
-export const backfillQueryFieldsAndStats = action({
+export const backfillQueryFieldsAndStats = internalAction({
   args: {},
+  returns: v.object({ dailyDates: v.number(), migratedArticles: v.number(), stats: statsValidator }),
   handler: async (ctx) => {
     const allFeeds: Doc<"feeds">[] = await ctx.runQuery(internal.migration.listFeeds, {});
     const feedGroupById = new Map(allFeeds.map((feed) => [feed._id, normalizeFeedGroup(feed)]));
@@ -247,6 +263,7 @@ export const backfillArticle = internalMutation({
   args: { articleId: v.id("articles") },
   returns: v.union(v.null(), v.object({
     feedGroup: v.string(),
+    indexed: v.boolean(),
     isSaved: v.boolean(),
     publishedDigestDate: v.string(),
     sourceType: v.union(v.literal("feed"), v.literal("manual"))
@@ -280,7 +297,7 @@ export const backfillArticle = internalMutation({
     const bodyChanged = hasContent && (body?.bodyHtml !== bodyHtml || body?.summaryHtml !== summaryHtml);
     const content = { bodyHtml, bodySource, summaryHtml };
     const queryPatch = { feedGroup, ...queryFields, sourceType };
-    const metadata = { feedGroup, isSaved: article.isSaved, publishedDigestDate: queryFields.publishedDigestDate, sourceType };
+    const metadata = { feedGroup, indexed: true, isSaved: article.isSaved, publishedDigestDate: queryFields.publishedDigestDate, sourceType };
 
     if (bodyChanged) {
       const nextBody = { ...body, articleId, ...content };
@@ -292,11 +309,7 @@ export const backfillArticle = internalMutation({
           await ctx.db.patch(articleId, { ...queryPatch, feedFolder: undefined });
           return metadata;
         }
-        return {
-          ...metadata,
-          feedGroup: article.sourceType === "feed" ? article.feedGroup || "" : "",
-          publishedDigestDate: article.sourceType === "feed" ? article.publishedDigestDate || "" : ""
-        };
+        return { ...metadata, indexed: false };
       }
       if (body) {
         await ctx.db.patch(body._id, content);
@@ -325,21 +338,22 @@ export const backfillBodiesAndStats = internalAction({
   args: {},
   returns: v.object({
     migratedArticles: v.number(),
-    stats: v.object({
-      all: v.number(),
-      feedGroups: v.record(v.string(), v.number()),
-      manual: v.number(),
-      saved: v.number()
-    })
+    stats: v.union(statsValidator, v.null()),
+    unpatchableArticles: v.number()
   }),
   handler: async (ctx) => {
     const stats = emptyStoredStats();
     const dailyFeedCounts: Record<string, number> = {};
+    let unpatchableArticles = 0;
 
     for await (const articleIds of articleIdPages(ctx)) {
       for (const articleId of articleIds) {
         const article = await ctx.runMutation(internal.migration.backfillArticle, { articleId });
         if (!article) {
+          continue;
+        }
+        if (!article.indexed) {
+          unpatchableArticles += 1;
           continue;
         }
         const { feedGroup, isSaved, publishedDigestDate, sourceType } = article;
@@ -350,24 +364,21 @@ export const backfillBodiesAndStats = internalAction({
         if (sourceType === "manual") {
           stats.manual += 1;
         } else {
-          if (feedGroup) {
-            stats.feedGroups[feedGroup] = (stats.feedGroups[feedGroup] || 0) + 1;
-          }
-          if (publishedDigestDate) {
-            dailyFeedCounts[publishedDigestDate] = (dailyFeedCounts[publishedDigestDate] || 0) + 1;
-          }
+          stats.feedGroups[feedGroup] = (stats.feedGroups[feedGroup] || 0) + 1;
+          dailyFeedCounts[publishedDigestDate] = (dailyFeedCounts[publishedDigestDate] || 0) + 1;
         }
       }
     }
 
-    await ctx.runMutation(internal.reader.replaceStats, {
-      dailyFeedCounts,
-      stats
-    });
+    const rebuiltStats = unpatchableArticles === 0 ? stats : null;
+    if (rebuiltStats) {
+      await ctx.runMutation(internal.reader.replaceStats, { dailyFeedCounts, stats: rebuiltStats });
+    }
 
     return {
       migratedArticles: stats.all,
-      stats
+      stats: rebuiltStats,
+      unpatchableArticles
     };
   }
 });
