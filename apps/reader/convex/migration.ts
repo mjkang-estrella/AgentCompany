@@ -287,10 +287,16 @@ export const backfillArticle = internalMutation({
       if (getDocumentSize(nextBody) > MAX_DOCUMENT_BYTES) {
         // The read path still serves the inline fallback when the combined body cannot fit.
         console.warn(`Reader backfill kept inline fields for oversized article ${articleId}`);
-        if (getDocumentSize({ ...article, ...queryPatch }) <= MAX_DOCUMENT_BYTES) {
+        const { feedFolder: _feedFolder, ...nextArticle } = { ...article, ...queryPatch };
+        if (getDocumentSize(nextArticle) <= MAX_DOCUMENT_BYTES) {
           await ctx.db.patch(articleId, { ...queryPatch, feedFolder: undefined });
+          return metadata;
         }
-        return metadata;
+        return {
+          ...metadata,
+          feedGroup: article.sourceType === "feed" ? article.feedGroup || "" : "",
+          publishedDigestDate: article.sourceType === "feed" ? article.publishedDigestDate || "" : ""
+        };
       }
       if (body) {
         await ctx.db.patch(body._id, content);
@@ -344,8 +350,12 @@ export const backfillBodiesAndStats = internalAction({
         if (sourceType === "manual") {
           stats.manual += 1;
         } else {
-          stats.feedGroups[feedGroup] = (stats.feedGroups[feedGroup] || 0) + 1;
-          dailyFeedCounts[publishedDigestDate] = (dailyFeedCounts[publishedDigestDate] || 0) + 1;
+          if (feedGroup) {
+            stats.feedGroups[feedGroup] = (stats.feedGroups[feedGroup] || 0) + 1;
+          }
+          if (publishedDigestDate) {
+            dailyFeedCounts[publishedDigestDate] = (dailyFeedCounts[publishedDigestDate] || 0) + 1;
+          }
         }
       }
     }
