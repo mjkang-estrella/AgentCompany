@@ -7,7 +7,8 @@
     "convex:deploy": "convex deploy",
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "test": "node --test"
+    "test": "node --import tsx --test",
+    "test:migration": "node --import tsx --test test/migration.test.mjs"
   },
   "dependencies": {
     "convex": "^1.36.1",
@@ -21,5 +22,9 @@
   },
   "optionalDependencies": {
     "@hugeicons-pro/core-stroke-rounded": "^4.1.0"
+  },
+  "devDependencies": {
+    "convex-test": "0.0.71",
+    "tsx": "~4.21.0"
   }
 }
