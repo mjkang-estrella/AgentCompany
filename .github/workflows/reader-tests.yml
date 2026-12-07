@@ -1,0 +1,27 @@
+name: Reader tests
+
+on:
+  pull_request:
+    paths:
+      - "apps/reader/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/reader-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Reader unit and migration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --workspace apps/reader
+      - run: npm test --workspace apps/reader
